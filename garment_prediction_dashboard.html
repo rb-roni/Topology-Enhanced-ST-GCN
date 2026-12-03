@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Garment Workstation Predictions</title>
+<style>
+:root{color-scheme:dark;--bg:#10191e;--panel:#17252b;--border:#2c4048;--text:#eaf2ef;--muted:#adc1c4;--work:#6bd5b4;--idle:#edb665}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:16px system-ui,sans-serif}main{max-width:1180px;margin:auto;padding:32px 20px}h1{font-size:clamp(1.6rem,4vw,2.45rem);margin:0}h2{font-size:1.05rem;margin:0 0 12px}p{color:var(--muted);margin:8px 0 14px}header{margin-bottom:20px}.panel{background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:16px;min-width:0}.inputs,.transport{display:flex;flex-wrap:wrap;align-items:end;gap:14px;margin-bottom:16px}.inputs label{display:grid;gap:5px;font-size:.88rem;color:var(--muted)}input,button,select{font:inherit;color:inherit}button,select{padding:7px 12px;background:#23363e;border:1px solid #4a646c;border-radius:7px}button{cursor:pointer}button:disabled{opacity:.5;cursor:default}.grid{display:grid;grid-template-columns:1.3fr 1fr;gap:14px}.cards{display:grid;grid-template-columns:1fr 1fr;gap:10px}.metric{background:#122026;padding:12px;border-radius:9px}.metric span,small{display:block;color:var(--muted);font-size:.82rem}.metric strong{display:block;font-size:clamp(1.1rem,3vw,1.7rem);margin-top:4px;font-variant-numeric:tabular-nums}.work{color:var(--work)}.idle{color:var(--idle)}video{width:100%;max-height:350px;background:#080e11;border-radius:9px}#seek{width:100%;accent-color:var(--work)}.transport{margin:10px 0 0;align-items:center}#clock{font-variant-numeric:tabular-nums}canvas{width:100%;height:55px;border-radius:6px;background:#10191e;cursor:crosshair;display:block}.legend{display:flex;flex-wrap:wrap;gap:12px;font-size:.83rem;color:var(--muted);margin-top:8px}.key::before{content:"";display:inline-block;width:9px;height:9px;margin-right:5px;background:currentColor}.prep{color:#79aef0}.sew{color:#6bd5b4}.status{min-height:1.4em;margin:0 0 12px}.notice{font-size:.85rem}.overall{margin-top:10px}#action{font-size:1.65rem}table{width:100%;border-collapse:collapse;margin-top:10px;font-size:.9rem}th,td{text-align:left;border-bottom:1px solid var(--border);padding:7px}th{color:var(--muted);font-weight:500}@media(max-width:760px){.grid{grid-template-columns:1fr}}[hidden]{display:none!important}
+</style>
+</head>
+<body><main>
+<header><h1>Garment Workstation Predictions</h1><p>Replay frame-level predictions and track working and idle time as the video plays.</p></header>
+<div class="inputs panel">
+  <label>Predictions CSV<input id="csv" type="file" accept=".csv,text/csv"></label>
+  <label>Recording<select id="recording" disabled aria-label="Recording"></select></label>
+  <label>Matching local video (optional)<input id="videoFile" type="file" accept="video/*" disabled></label>
+</div>
+<p id="status" class="status" role="status">Load test_frame_predictions.csv to start.</p>
+<div class="grid">
+<section class="panel">
+  <h2>Playback</h2>
+  <video id="video" playsinline preload="metadata" hidden></video>
+  <p id="emptyVideo" class="notice">Attach the matching video to watch it here. Playback also works with the prediction timeline alone.</p>
+  <div class="transport"><button id="play" disabled>Play</button><button id="reset" disabled>Restart</button><span id="clock">00:00.0 / 00:00.0</span></div>
+  <input id="seek" type="range" min="0" max="1" step="0.01" value="0" aria-label="Playback position" disabled>
+  <canvas id="timeline" aria-label="Predicted actions across the recording"></canvas>
+  <div class="legend"><span class="key idle">Idle</span><span class="key prep">Preparation</span><span class="key sew">Sewing</span><span>Gaps are unscored</span></div>
+</section>
+<section class="panel">
+  <h2>Current prediction</h2>
+  <strong id="action">—</strong><p id="detail">—</p>
+  <h2>Performance through playback</h2>
+  <div class="cards">
+    <div class="metric"><span>Predicted working</span><strong class="work" id="work">00:00.0</strong></div>
+    <div class="metric"><span>Predicted idle</span><strong class="idle" id="idle">00:00.0</strong></div>
+    <div class="metric"><span>Working share</span><strong id="share">—</strong></div>
+    <div class="metric"><span>Working vs. idle agreement</span><strong id="accuracy">—</strong></div>
+  </div>
+  <table><thead><tr><th scope="col">Scored time</th><th scope="col">Predicted</th><th scope="col">Annotated</th></tr></thead><tbody>
+  <tr><th scope="row">Working</th><td id="work2">00:00.0</td><td id="trueWork">00:00.0</td></tr>
+  <tr><th scope="row">Idle</th><td id="idle2">00:00.0</td><td id="trueIdle">00:00.0</td></tr>
+  </tbody></table>
+  <p class="notice overall">Preparation and sewing both count as working. Totals and agreement are weighted by the scored seconds reached in playback.</p>
+</section>
+</div>
+</main>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const actions = ['idle', 'preparation', 'sewing'];
+const colors = {idle:'#edb665', preparation:'#79aef0', sewing:'#6bd5b4'};
+const video = $('video');
+let recordings = new Map(), data = null, url = null, playing = false, position = 0, horizon = 0, base = 0;
+
+function parseCsv(text) {
+  const result = [];
+  let row = [], field = '', quoted = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '"') {
+      if (quoted && text[i + 1] === '"') { field += '"'; i++; }
+      else quoted = !quoted;
+    } else if (!quoted && (ch === ',' || ch === '\n' || ch === '\r')) {
+      row.push(field); field = '';
+      if (ch !== ',') {
+        if (row.some(Boolean)) result.push(row);
+        row = [];
+        if (ch === '\r' && text[i + 1] === '\n') i++;
+      }
+    } else field += ch;
+  }
+  if (quoted) throw new Error('The CSV has an unfinished quoted field.');
+  row.push(field);
+  if (row.some(Boolean)) result.push(row);
+  return result;
+}
+
+function loadPredictions(text) {
+  const [headers, ...rows] = parseCsv(text.replace(/^\uFEFF/, ''));
+  const required = ['video_file','time_s','labeled_s','true_action','pred_action', ...actions.map(a => 'p_' + a)];
+  const cols = Object.fromEntries(required.map(name => [name, headers?.indexOf(name) ?? -1]));
+  if (Object.values(cols).includes(-1)) throw new Error('Choose the frame-level test predictions CSV.');
+  const groups = new Map();
+  for (const row of rows) {
+    const name = row[cols.video_file];
+    const start = Number(row[cols.time_s]), duration = Number(row[cols.labeled_s]);
+    const actual = row[cols.true_action], pred = row[cols.pred_action];
+    if (!name || !Number.isFinite(start) || start < 0 || !Number.isFinite(duration) || duration < 0 ||
+        !actions.includes(actual) || !actions.includes(pred)) throw new Error('A prediction row has an invalid timestamp, duration, or action.');
+    if (!groups.has(name)) groups.set(name, []);
+    groups.get(name).push({start, duration, actual, pred, confidence: Number(row[cols['p_' + pred]])});
+  }
+  if (!groups.size) throw new Error('The CSV contains no predictions.');
+  return new Map([...groups].map(([name, frames]) => {
+    frames.sort((a,b) => a.start - b.start);
+    const prefix = [[0,0,0,0,0]];
+    for (const [i, frame] of frames.entries()) {
+      const next = frames[i + 1]?.start ?? Infinity;
+      frame.end = Math.min(frame.start + frame.duration, next);
+      const work = frame.pred !== 'idle', truth = frame.actual !== 'idle';
+      frame.weights = [Number(work), Number(!work), Number(truth), Number(!truth), Number(work === truth)];
+      prefix.push(prefix[i].map((total,j) => total + frame.weights[j] * (frame.end - frame.start)));
+    }
+    return [name, {frames, prefix, end: frames.at(-1).end}];
+  }));
+}
+
+function elapsedAt(recording, t) {
+  const {frames,prefix} = recording;
+  let low = 0, high = frames.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (frames[mid].start <= t + 1e-8) low = mid + 1;
+    else high = mid;
+  }
+  const i = low - 1;
+  if (i < 0) return {frame:null, totals:prefix[0]};
+  const frame = frames[i], portion = Math.max(0, Math.min(t,frame.end) - frame.start);
+  return {frame:t < frame.end ? frame : null, totals:prefix[i].map((v,j) => v + frame.weights[j]*portion)};
+}
+
+function clock(t) {
+  const ds = Math.round(t * 10);
+  return String(Math.floor(ds / 600)).padStart(2,'0') + ':' + String(((ds % 600) / 10).toFixed(1)).padStart(4,'0');
+}
+function percent(n) { return (100*n).toFixed(2) + '%'; }
+function drawTimeline() {
+  const canvas = $('timeline'), ratio = window.devicePixelRatio || 1;
+  const width = canvas.clientWidth, height = canvas.clientHeight;
+  canvas.width = width * ratio; canvas.height = height * ratio;
+  const ctx = canvas.getContext('2d');
+  ctx.scale(ratio,ratio);
+  if (!data || !horizon) return;
+  const scale = width / horizon;
+  for (const f of data.frames) {
+    if (f.end <= f.start) continue;
+    ctx.fillStyle = colors[f.pred];
+    ctx.fillRect(f.start*scale,19,(f.end-f.start)*scale,17);
+  }
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(Math.min(width-2,position*scale),7,2,41);
+}
+function render() {
+  if (!data) return;
+  const {frame,totals:[work,idle,actualWork,actualIdle,correct]} = elapsedAt(data,position);
+  $('action').textContent = frame ? frame.pred[0].toUpperCase()+frame.pred.slice(1) : 'Unscored';
+  $('action').style.color = frame ? colors[frame.pred] : '';
+  $('detail').textContent = frame ? 'Annotated ' + frame.actual +
+    (Number.isFinite(frame.confidence) ? ' · Model probability ' + percent(frame.confidence) : '') : 'No scored prediction at this timestamp.';
+  for (const id of ['work','work2']) $(id).textContent = clock(work);
+  for (const id of ['idle','idle2']) $(id).textContent = clock(idle);
+  $('trueWork').textContent = clock(actualWork); $('trueIdle').textContent = clock(actualIdle);
+  const total = work+idle;
+  $('share').textContent = total ? percent(work/total) : '—';
+  $('accuracy').textContent = total ? percent(correct/total) : '—';
+  $('clock').textContent = clock(position) + ' / ' + clock(horizon);
+  $('seek').value = position;
+  $('play').textContent = playing ? 'Pause' : 'Play';
+  drawTimeline();
+}
+function seek(t) {
+  position = Math.min(horizon,Math.max(0,t));
+  if (url && Number.isFinite(video.duration)) video.currentTime = Math.min(position,video.duration);
+  base = performance.now() - position*1000;
+  render();
+}
+function tick() {
+  if (!playing) return;
+  position = Math.min(horizon,url ? video.currentTime : (performance.now()-base)/1000);
+  if (position >= horizon || (url && video.ended)) { playing = false; video.pause(); }
+  render();
+  if (playing) requestAnimationFrame(tick);
+}
+function clearVideo() {
+  video.pause();
+  if (url) URL.revokeObjectURL(url);
+  url = null;
+  video.removeAttribute('src'); video.load(); video.hidden = true;
+  $('emptyVideo').hidden = false; $('videoFile').value = '';
+}
+function selectRecording() {
+  playing = false; clearVideo();
+  data = recordings.get($('recording').value);
+  horizon = data.end;
+  $('seek').max = horizon;
+  $('status').textContent = data.frames.length.toLocaleString() + ' scored frames loaded for ' + $('recording').value + '.';
+  seek(0);
+}
+$('csv').addEventListener('change',async e => {
+  const file = e.target.files[0]; if (!file) return;
+  try {
+    recordings = loadPredictions(await file.text());
+    $('recording').replaceChildren(...[...recordings.keys()].map(name => new Option(name,name)));
+    for (const id of ['recording','videoFile','play','reset','seek']) $(id).disabled = false;
+    selectRecording();
+  } catch(err) { $('status').textContent = err.message; }
+});
+$('recording').addEventListener('change',selectRecording);
+$('videoFile').addEventListener('change',e => {
+  const file = e.target.files[0]; if (!file) return;
+  playing = false; clearVideo();
+  url = URL.createObjectURL(file); video.src = url; video.hidden = false; $('emptyVideo').hidden = true;
+  $('status').textContent = file.name.toLowerCase() === $('recording').value.toLowerCase()
+    ? 'Video attached to ' + $('recording').value + '.'
+    : 'Attached video is named ' + file.name + '. Check that it matches ' + $('recording').value + '.';
+  seek(0);
+});
+video.addEventListener('loadedmetadata', () => {
+  if (!url || !Number.isFinite(video.duration)) return;
+  horizon = video.duration; $('seek').max = horizon; seek(0);
+});
+video.addEventListener('error',() => {
+  if (!url) return;
+  playing = false; clearVideo(); horizon = data.end; $('seek').max = horizon;
+  $('status').textContent = 'This browser could not play the video. CSV timeline playback is still available.';
+  seek(0);
+});
+$('play').addEventListener('click',async () => {
+  if (playing) { playing = false; video.pause(); render(); return; }
+  if (position >= horizon) seek(0);
+  try { if (url) await video.play(); }
+  catch { $('status').textContent = 'The video could not start. Try attaching a playable MP4.'; return; }
+  base = performance.now()-position*1000;
+  playing = true; tick();
+});
+$('reset').addEventListener('click',() => seek(0));
+$('seek').addEventListener('input', e => seek(Number(e.target.value)));
+$('timeline').addEventListener('click',e => {
+  const box = e.currentTarget.getBoundingClientRect();
+  if (data) seek(horizon*(e.clientX-box.left)/box.width);
+});
+window.addEventListener('resize',drawTimeline);
+drawTimeline();
+</script>
+</body>
+</html>
